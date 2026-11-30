@@ -10,6 +10,8 @@ from typing import Any, Literal
 from jsonschema import Draft202012Validator
 
 from paicli.config import PaiCliConfig
+from paicli.tools.output import ToolOutputStore
+from paicli.tools.pytest_check import PytestCheck
 
 DangerLevel = Literal["safe", "medium", "high"]
 ToolDecision = Literal["approve", "deny", "skip"]
@@ -21,6 +23,7 @@ class ToolResult:
     is_error: bool = False
     display_summary: str | None = None
     tool_use_id: str | None = None
+    output_ref: str | None = None
 
 
 @dataclass(slots=True)
@@ -31,6 +34,8 @@ class ToolContext:
         None
     )
     skill_context_buffer: Any | None = None
+    tool_outputs: ToolOutputStore | None = field(default_factory=ToolOutputStore)
+    pytest_check: PytestCheck | None = None
 
 
 @dataclass(slots=True)

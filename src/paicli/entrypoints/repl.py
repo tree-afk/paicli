@@ -34,7 +34,7 @@ from paicli.policy import AuditLog
 from paicli.prompt import PromptAssembler
 from paicli.rag import CodeIndex
 from paicli.render import RichRenderer
-from paicli.runtime import DurableTaskManager
+from paicli.runtime import TASK_MODES, DurableTaskManager
 from paicli.skill import SkillRegistry
 from paicli.snapshot import SnapshotService
 from paicli.tools import ToolRegistry
@@ -97,7 +97,7 @@ class PermissionModeController:
         return self.set("auto" if self.mode == "default" else "default")
 
 
-async def start_repl(cwd: str, config: PaiCliConfig) -> None:
+async def start_repl(cwd: str, config: PaiCliConfig, *, worker_mode: str = "react") -> None:
     console = Console()
     permission_mode = PermissionModeController(config)
     registry, mcp_manager = await build_tool_registry(config=config, cwd=cwd)
@@ -138,6 +138,8 @@ async def start_repl(cwd: str, config: PaiCliConfig) -> None:
         cwd=cwd,
         config=config,
         approval_callback=lambda request: _approval_prompt(request, console, permission_mode),
+        mode=config.prompt.agent_mode,
+        worker_mode=worker_mode,
     )
 
     history_path = Path.home() / ".paicli" / "history" / "prompt_history.txt"
@@ -596,7 +598,7 @@ def _task_command(arg: str, console: Console, cwd: str) -> None:
     sub, _, rest = arg.partition(" ")
     if sub == "add" and rest:
         try:
-            mode, prompt = _parse_mode_argument(rest, allowed={"react", "plan", "team"})
+            mode, prompt = _parse_mode_argument(rest, allowed=TASK_MODES)
         except ValueError as exc:
             console.print(f"[red]{exc}[/red]")
             return
@@ -616,7 +618,9 @@ def _task_command(arg: str, console: Console, cwd: str) -> None:
         rows = manager.list(limit=20)
         console.print(
             "\n".join(
-                f"{task.id} {task.status} {task.mode} attempts={task.attempts} {task.prompt[:80]}"
+                f"{task.id} {task.status} "
+                f"{task.mode + ' → ' + task.selected_mode if task.selected_mode else task.mode} "
+                f"attempts={task.attempts} {task.prompt[:80]}"
                 for task in rows
             )
             or "(no tasks)"

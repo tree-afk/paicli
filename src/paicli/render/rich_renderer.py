@@ -105,6 +105,9 @@ class RichRenderer:
             thinking = str(event.get("thinking") or "")
             self._thinking_buffer.append(thinking)
             self._update_live_thinking()
+        elif event_type == "mode_selected":
+            label = "Auto mode fallback" if event.get("fallback") else "Auto mode"
+            self.console.print(f"{label}: {event['mode']}. {event['reason']}", markup=False)
         elif event_type == "plan_status":
             self._flush_thinking()
             self._flush_markdown(title="Plan")

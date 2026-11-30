@@ -250,6 +250,7 @@ def _run_agent(
     timeout: float,
     max_turns: int,
     tool_overrides: dict[str, Any] | None = None,
+    mode: str = "react",
 ) -> CaseTrace:
     try:
         engine = build_engine(
@@ -263,7 +264,7 @@ def _run_agent(
     except Exception as exc:  # noqa: BLE001 - record setup failures
         return CaseTrace(error=f"engine setup failed: {exc}")
     try:
-        return asyncio.run(asyncio.wait_for(run_prompt(prompt, engine), timeout=timeout))
+        return asyncio.run(asyncio.wait_for(run_prompt(prompt, engine, mode=mode), timeout=timeout))
     except TimeoutError:
         return CaseTrace(error=f"agent timeout after {timeout:.0f}s")
     except Exception as exc:  # noqa: BLE001 - record agent failures
@@ -566,6 +567,7 @@ def run_instance(
     image_override: str | None = None,
     fetch_remote: str | None = None,
     max_turns: int = 30,
+    mode: str = "react",
 ) -> dict[str, Any]:
     instance_id = row["instance_id"]
     image = image_override or row["docker_image"]
@@ -593,6 +595,7 @@ def run_instance(
             timeout=1200,
             max_turns=max_turns,
             tool_overrides=create_container_tools(container_name),
+            mode=mode,
         )
     finally:
         agent_duration = round(time.perf_counter() - started, 2)
@@ -610,6 +613,9 @@ def run_instance(
         "base_commit": row["base_commit"],
         "image_used": image,
         "max_turns": max_turns,
+        "mode": mode,
+        "selected_mode": trace.routing.get("mode") if mode == "auto" else mode,
+        "routing": trace.routing,
         "agent_duration_s": agent_duration,
         "turns": trace.turns,
         "total_tokens": int(trace.usage.get("total_tokens") or 0),
@@ -669,6 +675,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image", help="Use one image for every task")
     parser.add_argument("--fetch-remote", help="Git remote used when a base commit is missing")
     parser.add_argument("--max-turns", type=int, default=30)
+    parser.add_argument("--mode", choices=["react", "auto"], default="react")
     args = parser.parse_args(argv)
     rows = [
         json.loads(line)
@@ -692,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
                 image_override=args.image,
                 fetch_remote=args.fetch_remote,
                 max_turns=args.max_turns,
+                mode=args.mode,
             )
         except Exception as exc:  # noqa: BLE001 - one task must not stop the suite
             result = {

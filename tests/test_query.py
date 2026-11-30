@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+
 from paicli.agent import QueryEngine
+from paicli.agent.query import query
 from paicli.config import load_config
-from paicli.skill import SkillRegistry
+from paicli.skill import SkillContextBuffer, SkillRegistry
 from paicli.tools import ToolRegistry, get_builtin_tools
 from paicli.types import Message
 
@@ -43,16 +46,23 @@ class SkillLoadingClient:
     provider_name = "fake-provider"
     max_context_window = 1000
 
-    def __init__(self):
+    def __init__(self, request_text: str, should_load: bool):
+        self.request_text = request_text
+        self.should_load = should_load
         self.calls = 0
 
-    async def chat(self, messages, tools, *, system_prompt):  # noqa: ARG002
+    async def chat(self, messages, tools, *, system_prompt):
         self.calls += 1
         if self.calls == 1:
-            user_content = str(messages[-1].content)
-            assert "Relevant skill candidates" in user_content
-            assert "demo-skill" in user_content
+            assert messages[-1].content == self.request_text
+            assert "- demo-skill: Use for the demo workflow" in system_prompt
+            assert "disabled-demo" not in system_prompt
+            assert "Apply the demo workflow now." not in system_prompt
             assert any(tool["function"]["name"] == "load_skill" for tool in tools)
+            if not self.should_load:
+                yield {"type": "text_delta", "text": "answered directly"}
+                yield {"type": "message_end", "stop_reason": "end_turn"}
+                return
             yield {
                 "type": "tool_call_delta",
                 "tool_call": {
@@ -118,30 +128,60 @@ def test_query_engine_executes_tool_and_replays_result(tmp_path, monkeypatch):
     assert result.turns == 2
 
 
-def test_load_skill_is_injected_in_the_same_query_next_model_turn(tmp_path, monkeypatch):
+@pytest.mark.parametrize("entry", ["agent", "worker"])
+@pytest.mark.parametrize(
+    ("request_text", "should_load"),
+    [
+        ("请处理这个工作流", True),
+        ("Use demo-skill for this task", True),
+        ("What is two plus two?", False),
+    ],
+)
+def test_model_can_choose_whether_to_load_an_advertised_skill(
+    tmp_path, monkeypatch, entry, request_text, should_load
+):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    SkillRegistry(tmp_path).create(
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    skills = SkillRegistry(tmp_path)
+    skills.create(
         "demo-skill",
         description="Use for the demo workflow",
         body="Apply the demo workflow now.",
         tags=["demo"],
     )
+    skills.create("disabled-demo", description="Disabled skill", body="Disabled instructions.")
+    assert skills.disable("disabled-demo")
     config = load_config(project_root=tmp_path)
+    config.llm.api_key = "test"
     registry = ToolRegistry()
     registry.register_all(get_builtin_tools())
-    client = SkillLoadingClient()
-    engine = QueryEngine(
-        llm_client=client,
-        tool_registry=registry,
-        config=config,
-        cwd=str(tmp_path),
-    )
+    client = SkillLoadingClient(request_text, should_load)
 
-    result = asyncio.run(engine.ask_complete_async("请使用 demo-skill 完成这个任务"))
+    async def run():
+        if entry == "agent":
+            engine = QueryEngine(
+                llm_client=client, tool_registry=registry, config=config, cwd=str(tmp_path)
+            )
+            return [event async for event in engine.ask(request_text)]
+        return [
+            event
+            async for event in query(
+                llm_client=client,
+                tool_registry=registry,
+                system_prompt="Worker",
+                user_message=request_text,
+                history=[],
+                cwd=str(tmp_path),
+                config=config,
+                skill_context_buffer=SkillContextBuffer(),
+            )
+        ]
 
-    assert result.text == "skill applied"
-    assert result.turns == 2
-    assert client.calls == 2
+    events = asyncio.run(run())
+    assert client.calls == (2 if should_load else 1)
+    assert [event["text"] for event in events if event["type"] == "text_delta"] == [
+        "skill applied" if should_load else "answered directly"
+    ]
 
 
 def test_query_integrates_context_compression_and_detailed_usage(tmp_path, monkeypatch):

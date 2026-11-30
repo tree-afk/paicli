@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-TASK_MODES = {"react", "plan", "team"}
+from paicli.agent.routing import AGENT_MODES
+
+TASK_MODES = AGENT_MODES
 TERMINAL_STATUSES = {"completed", "failed", "canceled"}
 
 
@@ -23,6 +25,7 @@ class TaskRecord:
     worker_id: str | None = None
     lease_expires_at: str | None = None
     scope: str = ""
+    selected_mode: str | None = None
 
 
 class DurableTaskManager:
@@ -94,7 +97,7 @@ class DurableTaskManager:
                 f"""
                 update tasks
                 set status = 'running', updated_at = ?, worker_id = ?, lease_expires_at = ?,
-                    attempts = attempts + 1, error = null
+                    attempts = attempts + 1, error = null, selected_mode = null
                 where id = ?
                   and (status = 'queued'
                        or (status = 'running'
@@ -131,6 +134,20 @@ class DurableTaskManager:
                 {scope_clause}
                 """,
                 params,
+            )
+            return cursor.rowcount == 1
+
+    def record_selected_mode(self, task: TaskRecord, mode: str) -> bool:
+        if mode not in {"react", "plan", "team"}:
+            raise ValueError("invalid selected execution mode")
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                update tasks set selected_mode = ?, updated_at = ?
+                where id = ? and scope = ? and status = 'running' and mode = 'auto'
+                  and worker_id = ? and attempts = ?
+                """,
+                (mode, _now(), task.id, task.scope, task.worker_id, task.attempts),
             )
             return cursor.rowcount == 1
 
@@ -188,7 +205,7 @@ class DurableTaskManager:
                 f"""
                 update tasks
                 set status = 'queued', updated_at = ?, worker_id = null,
-                    lease_expires_at = null,
+                    lease_expires_at = null, selected_mode = null,
                     error = coalesce(error, 'worker lease expired; task requeued')
                 where status = 'running'
                   and (lease_expires_at is null or lease_expires_at <= ?)
@@ -254,6 +271,7 @@ class DurableTaskManager:
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("begin immediate")
             conn.execute(
                 """
                 create table if not exists tasks (
@@ -268,7 +286,8 @@ class DurableTaskManager:
                     attempts integer not null default 0,
                     worker_id text,
                     lease_expires_at text,
-                    scope text not null default ''
+                    scope text not null default '',
+                    selected_mode text
                 )
                 """
             )
@@ -279,6 +298,7 @@ class DurableTaskManager:
                 "worker_id": "alter table tasks add column worker_id text",
                 "lease_expires_at": "alter table tasks add column lease_expires_at text",
                 "scope": "alter table tasks add column scope text not null default ''",
+                "selected_mode": "alter table tasks add column selected_mode text",
             }
             for column, statement in migrations.items():
                 if column not in existing:
@@ -294,7 +314,7 @@ class DurableTaskManager:
 
 _TASK_COLUMNS = (
     "id, prompt, status, created_at, updated_at, result, error, mode, attempts, "
-    "worker_id, lease_expires_at, scope"
+    "worker_id, lease_expires_at, scope, selected_mode"
 )
 
 

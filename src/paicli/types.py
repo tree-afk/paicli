@@ -14,6 +14,7 @@ class Message:
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    output_ref: str | None = None
 
 
 @dataclass(slots=True)
@@ -95,6 +96,8 @@ class QueryResult:
     turns: int
     usage: Usage = field(default_factory=Usage)
     cost: dict[str, Any] = field(default_factory=dict)
+    mode: str | None = None
+    routing: dict[str, Any] = field(default_factory=dict)
 
 
 def _first_int(value: dict[str, Any], *keys: str, fallback: Any = 0) -> int:

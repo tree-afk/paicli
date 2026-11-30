@@ -10,7 +10,7 @@ This file tracks the Python port against the existing Java and TypeScript implem
   - `--provider`
   - `--model`
   - `--plain`
-  - `--mode react|plan|team`
+  - `--mode react|plan|team|auto`
   - `--worker-mode react|plan`
   - `--json` usage/cost output
   - `--cwd`
@@ -48,6 +48,7 @@ This file tracks the Python port against the existing Java and TypeScript implem
   - Multi-Agent orchestrator with Planner, Worker, Reviewer, dependency scheduling, parallel workers, review approval parsing, bounded retry, and per-worker `react|plan` mode
   - isolated Skill context per SubAgent and per parallel Plan task
   - SDK entrypoint with ReAct, Plan-and-Execute, and Multi-Agent methods
+  - opt-in model routing with a `mode_selected` event, ReAct fallback, and aggregated usage
   - pre/post side-history snapshots around Agent runs
 - Configuration:
   - defaults
@@ -64,6 +65,7 @@ This file tracks the Python port against the existing Java and TypeScript implem
   - `glob` / `glob_files`
   - `grep` / `grep_code`
   - `bash` / `execute_command`
+  - task-scoped `read_tool_output` for paged reads of saved stdout and stderr
   - `web_search`
   - `web_fetch`
   - `save_memory`
@@ -89,7 +91,7 @@ This file tracks the Python port against the existing Java and TypeScript implem
   - `~/.paicli/skills.json` disabled-state store
   - `load_skill` with one-shot SkillContextBuffer injection
   - current-query next-turn Skill injection (no one-request delay)
-  - name/description/tag Top-K matcher with Chinese n-gram support
+  - model selection using the names and descriptions of all enabled Skills in the dynamic prompt
   - safe project/user create/update and model-proposed `save_skill`
   - `/skill list/show/on/off/reload`
 - RAG:

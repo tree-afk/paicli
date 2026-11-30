@@ -13,7 +13,7 @@ from paicli.tools.base import ToolContext
 
 def _build_registry() -> ToolRegistry:
     registry = ToolRegistry()
-    registry.register_all(get_builtin_tools())
+    registry.register_all([tool for tool in get_builtin_tools() if tool.name != "read_tool_output"])
     return registry
 
 
@@ -53,7 +53,7 @@ async def _handle_request(request: dict[str, Any], cwd: str) -> dict[str, Any]:
         config.policy.hitl_mode = "never"
         result = await tool.execute(
             params.get("arguments") or {},
-            ToolContext(cwd=cwd, config=config),
+            ToolContext(cwd=cwd, config=config, tool_outputs=None),
         )
         return {
             "jsonrpc": "2.0",

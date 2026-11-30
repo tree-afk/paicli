@@ -11,8 +11,8 @@ from paicli.policy import CommandGuard
 from paicli.policy.command_guard import CommandPolicyError
 from paicli.tools import get_builtin_tools
 from paicli.tools.base import Tool, ToolContext, ToolResult, object_schema
+from paicli.tools.builtins import command_tool_result
 
-MAX_OUTPUT_CHARS = 20_000
 # _run_agent caps a whole run at 1200s, so no single command may outlive it.
 MAX_COMMAND_TIMEOUT = 1_200.0
 _WALL_SLACK = 60.0
@@ -281,15 +281,10 @@ def create_container_bash_tools(container_name: str) -> dict[str, Tool]:
             proc.kill()
             await proc.wait()
             return ToolResult(f"Command timed out after {timeout:.0f}s", is_error=True)
-        output = (stdout + stderr).decode("utf-8", errors="replace")
-        if len(output) > MAX_OUTPUT_CHARS:
-            output = output[:MAX_OUTPUT_CHARS] + "\n... [truncated]"
+        result = command_tool_result(stdout, stderr, proc.returncode, context)
         if hunting:
-            output += _hunting_note(hunting_attempts)
-        return ToolResult(
-            output or f"(exit {proc.returncode}, no output)",
-            is_error=proc.returncode != 0,
-        )
+            result.content += _hunting_note(hunting_attempts)
+        return result
 
     parameters = object_schema(
         {

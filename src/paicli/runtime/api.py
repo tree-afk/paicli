@@ -151,33 +151,42 @@ class RuntimeApiServer:
             config=self.config,
             cwd=self.cwd,
         )
-        history = self._thread_history(thread_id) if mode == "react" else []
+        history = self._thread_history(thread_id) if mode in {"react", "auto"} else []
         text = ""
         events = _engine_events(engine, mode, message, history=history)
         total_tokens = 0
+        routing: dict[str, Any] = {}
         async for event in events:
             event_type = str(event.get("type"))
             if event_type == "text_delta":
                 text += str(event.get("text") or "")
                 self._append_event(thread_id, "message.delta", {"text": event.get("text") or ""})
+            elif event_type == "mode_selected":
+                routing["selected_mode"] = event["mode"]
+                routing["routing"] = {key: value for key, value in event.items() if key != "type"}
+                self._append_event(thread_id, "mode_selected", event)
             elif event_type in {"tool_call", "tool_result", "error", "done"}:
                 self._append_event(thread_id, event_type, _jsonable(event))
                 if event_type == "error":
                     raise event["error"]
                 if event_type == "done":
                     total_tokens = int(event.get("total_tokens") or 0)
+                    if mode == "auto":
+                        routing["usage"] = event.get("usage") or {}
+                        routing["cost"] = event.get("cost") or {}
         self._append_thread_message(thread_id, "user", message)
         self._append_thread_message(thread_id, "assistant", text)
         self._append_event(
             thread_id,
             "turn.completed",
-            {"text": text, "mode": mode, "total_tokens": total_tokens},
+            {"text": text, "mode": mode, "total_tokens": total_tokens, **routing},
         )
         return {
             "thread_id": thread_id,
             "text": text,
             "mode": mode,
             "total_tokens": total_tokens,
+            **routing,
         }
 
     def _worker_loop(self, worker_id: str) -> None:
@@ -233,6 +242,9 @@ class RuntimeApiServer:
                 raise TaskCanceledError(task.id)
             if event.get("type") == "text_delta":
                 text += str(event.get("text") or "")
+            elif event.get("type") == "mode_selected":
+                if not self.task_manager.record_selected_mode(task, event["mode"]):
+                    raise TaskCanceledError(task.id)
             elif event.get("type") == "error":
                 raise event["error"]
         return text
@@ -406,6 +418,8 @@ def _validate_mode(mode: str) -> str:
 
 
 def _engine_events(engine: QueryEngine, mode: str, message: str, *, history=None):
+    if mode == "auto":
+        return engine.ask(message, history=history, mode="auto")
     if mode == "plan":
         return engine.plan(message)
     if mode == "team":

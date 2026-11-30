@@ -37,6 +37,7 @@ from rich.console import Console
 
 from paicli import __version__
 from paicli.agent import QueryEngine
+from paicli.agent.routing import AGENT_MODES
 from paicli.bootstrap import build_tool_registry
 from paicli.config import get_config_paths, load_config
 from paicli.entrypoints.repl import start_repl
@@ -95,7 +96,7 @@ def main(
     # --- Agent mode ---
     mode: Annotated[
         str | None,
-        typer.Option("--mode", help="Agent mode: react, plan, or team"),
+        typer.Option("--mode", help="Agent mode: react, plan, team, or auto"),
     ] = None,
     worker_mode: Annotated[
         str,
@@ -148,14 +149,12 @@ def main(
     if plain:
         config.render_mode = "plain"
 
+    selected_mode = (mode or config.prompt.agent_mode or "react").strip().lower()
+    if selected_mode not in AGENT_MODES:
+        raise typer.BadParameter("mode must be react, plan, team, or auto", param_hint="--mode")
+    if worker_mode not in {"react", "plan"}:
+        raise typer.BadParameter("worker-mode must be react or plan", param_hint="--worker-mode")
     if prompt is not None:
-        selected_mode = (mode or config.prompt.agent_mode or "react").lower()
-        if selected_mode not in {"react", "plan", "team"}:
-            raise typer.BadParameter("mode must be react, plan, or team", param_hint="--mode")
-        if worker_mode not in {"react", "plan"}:
-            raise typer.BadParameter(
-                "worker-mode must be react or plan", param_hint="--worker-mode"
-            )
         asyncio.run(
             _run_prompt(
                 prompt,
@@ -167,7 +166,8 @@ def main(
             )
         )
     else:
-        asyncio.run(start_repl(str(root), config))
+        config.prompt.agent_mode = selected_mode
+        asyncio.run(start_repl(str(root), config, worker_mode=worker_mode))
 
 
 # ---------------------------------------------------------------------------
@@ -342,6 +342,8 @@ async def _run_prompt(
             result = await engine.plan_complete_async(prompt)
         elif mode == "team":
             result = await engine.team_complete_async(prompt, worker_mode=worker_mode)
+        elif mode == "auto":
+            result = await engine.ask_complete_async(prompt, mode="auto", worker_mode=worker_mode)
         else:
             result = await engine.ask_complete_async(prompt)
     except Exception as exc:  # noqa: BLE001 - CLI should report model/config errors cleanly
@@ -353,7 +355,12 @@ async def _run_prompt(
                 {
                     "text": result.text,
                     "mode": mode,
-                    "worker_mode": worker_mode if mode == "team" else None,
+                    **(
+                        {"selected_mode": result.mode, "routing": result.routing}
+                        if mode == "auto"
+                        else {}
+                    ),
+                    "worker_mode": worker_mode if (result.mode or mode) == "team" else None,
                     "turns": result.turns,
                     "total_tokens": result.total_tokens,
                     "usage": result.usage.to_dict(),
@@ -363,6 +370,9 @@ async def _run_prompt(
             )
         )
     else:
+        if mode == "auto":
+            label = "Auto mode fallback" if result.routing.get("fallback") else "Auto mode"
+            typer.echo(f"{label}: {result.mode}. {result.routing.get('reason', '')}", err=True)
         typer.echo(result.text)
 
 

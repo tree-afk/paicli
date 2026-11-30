@@ -218,7 +218,7 @@ def _install_run_instance_mocks(monkeypatch, events, overrides, *, agent_error=N
     def fake_stop(name):
         events.append(("stop", name))
 
-    def fake_agent(prompt, repo, *, timeout, max_turns, tool_overrides=None):  # noqa: ARG001
+    def fake_agent(prompt, repo, *, timeout, max_turns, tool_overrides=None, mode="react"):  # noqa: ARG001
         events.append(("agent", tool_overrides))
         if agent_error is not None:
             raise agent_error
@@ -589,7 +589,9 @@ def test_run_instance_reports_agent_api_failure_as_infra_error(tmp_path, monkeyp
     events: list = []
     _install_run_instance_mocks(monkeypatch, events, {"bash": object()})
 
-    def failing_agent(prompt, repo, *, timeout, max_turns, tool_overrides=None):  # noqa: ARG001
+    def failing_agent(  # noqa: ARG001
+        prompt, repo, *, timeout, max_turns, tool_overrides=None, mode="react"
+    ):
         return CaseTrace(error="deepseek API returned HTTP 402")
 
     monkeypatch.setattr(runner, "_run_agent", failing_agent)

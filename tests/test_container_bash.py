@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import sys
 
 import pytest
 
@@ -11,9 +13,12 @@ from eval.container_bash import (
 )
 from eval.swebench_pro_runner import SWEBENCH_BLOCKED_COMMANDS
 from paicli.config import load_config
+from paicli.context import ContextBudget, ContextWindowManager
 from paicli.policy.command_guard import CommandPolicyError
 from paicli.policy.path_guard import PathPolicyError
+from paicli.tools import get_builtin_tools
 from paicli.tools.base import ToolContext
+from paicli.types import Message
 
 
 class _FakeProcess:
@@ -110,14 +115,95 @@ def test_container_bash_marks_nonzero_exit_as_error(tmp_path, monkeypatch):
     assert "boom" in result.content
 
 
-def test_container_bash_truncates_long_output(tmp_path, monkeypatch):
-    process = _FakeProcess(stdout=b"x" * 25_000)
-    _install_process(monkeypatch, process)
+@pytest.mark.parametrize("container", [False, True])
+def test_saved_bash_output_is_readable_after_context_cleanup(tmp_path, monkeypatch, container):
+    stdout = "a" * 12_000 + "中间线索" + "b" * 12_000
+    stderr = "warnings\n" * 2_000 + "final exception"
+    context = _context(tmp_path)
+    tools = {tool.name: tool for tool in get_builtin_tools()}
+    if container:
+        process = _FakeProcess(stdout=stdout.encode(), stderr=stderr.encode(), returncode=2)
+        _install_process(monkeypatch, process)
+        bash = create_container_bash_tools("paicli-bash-test")["bash"]
+        command = "pytest"
+    else:
+        (tmp_path / "emit.py").write_text(
+            "import sys\n"
+            f"sys.stdout.buffer.write({stdout.encode()!r})\n"
+            f"sys.stderr.buffer.write({stderr.encode()!r})\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        bash = tools["bash"]
+        command = f'"{sys.executable}" emit.py'
 
-    result = _run({"command": "cat big"}, _context(tmp_path))
+    files_before = set(tmp_path.iterdir())
+    result = asyncio.run(bash.handler({"command": command}, context))
+    assert set(tmp_path.iterdir()) == files_before
+    assert result.is_error
+    assert result.output_ref
+    assert "Exit 2" in result.output_ref
+    assert "final exception" in result.content
+    assert len(result.content) < 4_000
+    output_id = re.search(r"out_[0-9a-f]+", result.output_ref)[0]
 
-    assert len(result.content) == 20_000 + len("\n... [truncated]")
-    assert result.content.endswith("\n... [truncated]")
+    call = Message(
+        role="assistant",
+        content="",
+        tool_calls=[{"id": "bash_1", "function": {"name": "bash", "arguments": "{}"}}],
+    )
+    messages = [
+        Message(role="user", content="run the tests"),
+        call,
+        Message("tool", result.content, tool_call_id="bash_1", output_ref=result.output_ref),
+        Message(role="user", content="check the result"),
+        Message(role="assistant", content="I will check it."),
+        Message(role="user", content="continue"),
+    ]
+    budget = ContextBudget(1_300, 100, reserve_tokens=20)
+    manager = ContextWindowManager(budget, min_recent_messages=2)
+    cleared = manager.prepare(messages)
+    assert cleared.compressed
+    assert cleared.messages[1] == call
+    assert cleared.messages[2].tool_call_id == "bash_1"
+    assert cleared.messages[2].content == result.output_ref
+    assert "final exception" in messages[2].content
+
+    manager = ContextWindowManager(budget, min_recent_messages=2, max_history_messages=4)
+    summary = manager.prepare(cleared.messages)
+    assert summary.summarized_messages > 0
+    assert output_id in summary.messages[0].content
+
+    recent_call = Message(
+        role="assistant",
+        content="",
+        tool_calls=[{"id": "bash_2", "function": {"name": "bash", "arguments": "{}"}}],
+    )
+    recent_result = Message(
+        "tool", result.content, tool_call_id="bash_2", output_ref=result.output_ref
+    )
+    manager = ContextWindowManager(ContextBudget(2_100, 100, reserve_tokens=20))
+    cleared_again = manager.prepare(
+        [*messages, recent_call, recent_result, Message("assistant", "Done")]
+    )
+    assert cleared_again.compressed
+    assert cleared_again.messages[2].content == result.output_ref
+    assert cleared_again.messages[-3:-1] == [recent_call, recent_result]
+
+    args = {"id": output_id, "stream": "stdout", "offset": 12_000, "limit": 4}
+    read_tool = tools["read_tool_output"]
+    page = asyncio.run(read_tool.execute(args, context))
+    assert page.content.startswith("中间线索")
+    assert "offset 12004" in page.content
+    error_page = asyncio.run(
+        read_tool.execute(
+            {"id": output_id, "stream": "stderr", "offset": len(stderr) - 15},
+            context,
+        )
+    )
+    assert error_page.content == "final exception"
+    unavailable = asyncio.run(read_tool.execute(args, _context(tmp_path)))
+    assert unavailable.is_error
 
 
 def test_container_bash_timeout_kills_process(tmp_path, monkeypatch):

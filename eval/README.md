@@ -1,7 +1,10 @@
 # PaiCLI SWE-bench Pro Evaluation
 
 This harness runs PaiCLI on SWE-bench Pro V2 instances and grades the resulting
-patch. It does not change the ReAct, memory, MCP, or multi-agent runtime.
+patch. By default it runs ReAct. Pass `--mode auto` to evaluate model routing
+and log the selected mode, fallback status, and routing usage in the trace.
+The overall timeout applies to both modes. `--max-turns` limits the ReAct loop
+or each Plan task. Team workers have their own existing turn limits.
 
 ## Layout
 

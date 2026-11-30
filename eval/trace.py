@@ -15,6 +15,7 @@ class CaseTrace:
     context_compressions: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     duration_s: float = 0.0
+    routing: dict[str, Any] = field(default_factory=dict)
 
 
 def trace_from_events(events: list[dict[str, Any]]) -> CaseTrace:
@@ -38,6 +39,8 @@ def trace_from_events(events: list[dict[str, Any]]) -> CaseTrace:
             )
         elif event_type == "context_compressed":
             trace.context_compressions.append(dict(event))
+        elif event_type == "mode_selected":
+            trace.routing = {key: value for key, value in event.items() if key != "type"}
         elif event_type == "done":
             trace.turns = int(event.get("total_turns") or 0)
             trace.usage = dict(event.get("usage") or {})

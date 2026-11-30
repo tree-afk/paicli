@@ -5,6 +5,7 @@ import asyncio
 from paicli.agent.agent import Agent
 from paicli.agent.orchestrator import AgentOrchestrator
 from paicli.agent.plan_execute import PlanExecuteAgent
+from paicli.agent.routing import AgentMode
 from paicli.config import PaiCliConfig
 from paicli.llm.base import LlmClient
 from paicli.prompt import PromptAssembler
@@ -37,7 +38,14 @@ class QueryEngine:
             provider=llm_client.provider_name,
         ).build_static()
 
-    async def ask(self, message: str, history: list[Message] | None = None):
+    async def ask(
+        self,
+        message: str,
+        history: list[Message] | None = None,
+        *,
+        mode: AgentMode = "react",
+        worker_mode: str = "react",
+    ):
         agent = Agent(
             llm_client=self.llm_client,
             tool_registry=self.tool_registry,
@@ -46,6 +54,8 @@ class QueryEngine:
             config=self.config,
             approval_callback=self.approval_callback,
             max_turns=self.max_turns,
+            mode=mode,
+            worker_mode=worker_mode,
         )
         agent.history = list(history or [])
         async for event in agent.run(message):
@@ -78,23 +88,13 @@ class QueryEngine:
         self,
         message: str,
         history: list[Message] | None = None,
+        *,
+        mode: AgentMode = "react",
+        worker_mode: str = "react",
     ) -> QueryResult:
-        text = ""
-        tokens = 0
-        turns = 0
-        usage = Usage()
-        cost = {}
-        async for event in self.ask(message, history):
-            if event.get("type") == "text_delta":
-                text += str(event.get("text") or "")
-            elif event.get("type") == "error":
-                raise event["error"]
-            elif event.get("type") == "done":
-                tokens = int(event.get("total_tokens") or 0)
-                turns = int(event.get("total_turns") or 0)
-                usage = Usage.from_mapping(event.get("usage") or {})
-                cost = dict(event.get("cost") or {})
-        return QueryResult(text=text, total_tokens=tokens, turns=turns, usage=usage, cost=cost)
+        return await self._complete_from_events(
+            self.ask(message, history, mode=mode, worker_mode=worker_mode)
+        )
 
     async def plan_complete_async(self, message: str) -> QueryResult:
         return await self._complete_from_events(self.plan(message))
@@ -102,8 +102,17 @@ class QueryEngine:
     async def team_complete_async(self, message: str, *, worker_mode: str = "react") -> QueryResult:
         return await self._complete_from_events(self.team(message, worker_mode=worker_mode))
 
-    def ask_complete(self, message: str, history: list[Message] | None = None) -> QueryResult:
-        return asyncio.run(self.ask_complete_async(message, history))
+    def ask_complete(
+        self,
+        message: str,
+        history: list[Message] | None = None,
+        *,
+        mode: AgentMode = "react",
+        worker_mode: str = "react",
+    ) -> QueryResult:
+        return asyncio.run(
+            self.ask_complete_async(message, history, mode=mode, worker_mode=worker_mode)
+        )
 
     def plan_complete(self, message: str) -> QueryResult:
         return asyncio.run(self.plan_complete_async(message))
@@ -117,14 +126,27 @@ class QueryEngine:
         turns = 0
         usage = Usage()
         cost = {}
+        mode = None
+        routing = {}
         async for event in events:
             if event.get("type") == "text_delta":
                 text += str(event.get("text") or "")
             elif event.get("type") == "error":
                 raise event["error"]
+            elif event.get("type") == "mode_selected":
+                routing = {key: value for key, value in event.items() if key != "type"}
             elif event.get("type") == "done":
                 tokens += int(event.get("total_tokens") or 0)
                 turns += int(event.get("total_turns") or 0)
                 usage = usage + Usage.from_mapping(event.get("usage") or {})
                 cost = dict(event.get("cost") or cost)
-        return QueryResult(text=text, total_tokens=tokens, turns=turns, usage=usage, cost=cost)
+                mode = event.get("mode") or mode
+        return QueryResult(
+            text=text,
+            total_tokens=tokens,
+            turns=turns,
+            usage=usage,
+            cost=cost,
+            mode=mode,
+            routing=routing,
+        )

@@ -36,7 +36,7 @@ PaiCLI Python 是一个运行在终端里的 AI Agent CLI，面向真实项目�
 - 内置文件、Shell、grep、glob、记忆、网页搜索、网页抓取、代码搜索等工具
 - HITL 人工确认、命令/路径安全策略和 JSONL 审计日志
 - MCP client，支持 stdio 和 Streamable HTTP MCP server
-- Skill 系统，支持内置、用户级和项目级分层、输入 Top-K 匹配、`load_skill` 当前回合懒加载，
+- Skill 系统，支持内置、用户级和项目级分层、模型根据名称和描述选择、`load_skill` 按需加载，
   以及经 HITL 确认的 `save_skill` 流程沉淀
 - Chrome DevTools MCP 配置助手
 - PaiCLI 自身也可以作为 MCP server 暴露内置工具
@@ -81,6 +81,7 @@ uv run paicli -p "帮我总结这个项目"
 ```bash
 uv run paicli --mode plan -p "先读取 README，再验证项目" --json
 uv run paicli --mode team --worker-mode plan -p "并行审计核心模块" --json
+uv run paicli --mode auto -p "检查项目并修复失败测试" --json
 ```
 
 检查当前环境：
@@ -141,6 +142,14 @@ uv run paicli -p "解释这个仓库"
 
 ## 交互命令
 
+在本地 ReAct 模式里，需要核验某个 pytest 文件或用例时，可以在请求末尾用空格隔开并写明目标。例如：
+
+```text
+修复过期记忆仍被召回的问题。 验证目标：tests/test_memory.py::test_expired_memories_are_purged_from_reads_and_stats
+```
+
+Agent 通过内置命令工具直接运行指定目标。PaiCLI 核对本次 pytest 报告、退出码和运行前后的工作区内容。最终版本缺少有效结果时，只要还有轮次，就提醒一次；结束时显示指定目标的验证状态。验证目标也支持英文前缀 `verify-pytest:`。
+
 进入 `uv run paicli` 后，可以使用这些 slash commands：
 
 ```text
@@ -176,7 +185,7 @@ uv run paicli -p "解释这个仓库"
 /skill reload
 /mcp
 /task
-/task add [--mode react|plan|team] <task>
+/task add [--mode react|plan|team|auto] <task>
 /task cancel <task_id>
 /task log <task_id>
 /snapshot
@@ -200,6 +209,7 @@ PaiCLI 内置了一组 Agent 可以调用的本地工具和联网工具：
 - `glob` / `glob_files`
 - `grep` / `grep_code`
 - `bash` / `execute_command`
+- `read_tool_output`
 - `web_search`
 - `web_fetch`
 - `save_memory`
@@ -211,6 +221,8 @@ PaiCLI 内置了一组 Agent 可以调用的本地工具和联网工具：
 
 写文件、执行命令、远程 MCP 写操作、恢复快照等危险动作，会经过 policy、HITL 和 audit 处理。
 `save_skill` 也必须经过 HITL；模型可以提议沉淀，但不会静默改变后续行为。
+
+Agent 执行 Bash 时，超过 4,000 字符的输出会分开暂存 stdout 和 stderr，并返回退出码、预览和输出 ID。失败时预览优先保留 stderr 末尾。模型可以在当前任务内用 `read_tool_output` 按字符偏移分段读取原日志。上下文压缩优先用可回读的引用替换较早的日志预览。
 
 交互模式下按 `Shift+Tab` 可在两种会话权限模式间切换：
 
@@ -226,7 +238,7 @@ Skill 按 `builtin -> user -> project` 加载，同名时后层覆盖前层：
 - user：`~/.paicli/skills/*/SKILL.md`，跨项目复用
 - project：`.paicli/skills/*/SKILL.md`，最贴近当前仓库并拥有最高优先级
 
-每次用户输入先用 name、description、tags 做中英文词法/字符 n-gram Top-K 匹配，再把候选交给模型决定是否调用 `load_skill`。Skill 正文只在真正加载后进入当前 ReAct 的下一模型轮；每个并发子 Agent 都有独立 Skill 缓冲区，不会串线。
+请求的动态提示词包含所有已启用 Skill 的名称和描述。模型结合任务判断是否调用 `load_skill`，可以加载多个 Skill，也可以直接处理任务。调用后，Skill 正文会进入当前执行循环的下一轮模型请求。每个并发子 Agent 都有独立的 Skill 缓冲区。
 
 当一次成功流程具备稳定输入、明确步骤和可复用边界时，模型可以调用 `save_skill` 提议写入 project 或 user 层。该工具默认拒绝覆盖已有 Skill，并强制人工确认。
 
@@ -324,6 +336,12 @@ Chrome DevTools MCP 会把浏览器页面和 DevTools 状态暴露给 Agent。�
 ## Runtime API
 
 PaiCLI 内置轻量 Runtime API，适合外部系统接入线程、turn、事件和后台任务。
+
+使用 `paicli --mode auto` 启动交互会话，或给单次 CLI、SDK 的
+`engine.ask(message, mode="auto")`、Runtime turn 和后台任务指定 `auto`。
+路由模型根据任务及近期对话选择执行方式，并在失败、超时或返回无效结果时使用 ReAct。
+CLI JSON 和 Runtime turn 返回实际选择、路由详情与含路由请求的总用量。后台任务
+在 `mode` 保留请求值，在 `selected_mode` 记录当前执行尝试选择的模式。
 
 启动服务：
 

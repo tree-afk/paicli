@@ -12,12 +12,13 @@ from paicli.tools import ToolRegistry, get_builtin_tools
 from paicli.tools.base import Tool
 
 
-async def run_prompt(prompt: str, agent: Any) -> CaseTrace:
+async def run_prompt(prompt: str, agent: Any, *, mode: str = "react") -> CaseTrace:
     started = time.perf_counter()
     events: list[dict[str, Any]] = []
     error: str | None = None
     try:
-        async for event in agent.ask(prompt):
+        execution = agent.ask(prompt, mode="auto") if mode == "auto" else agent.ask(prompt)
+        async for event in execution:
             events.append(event)
     except Exception as exc:  # noqa: BLE001 - evaluation must record agent failures
         error = str(exc)

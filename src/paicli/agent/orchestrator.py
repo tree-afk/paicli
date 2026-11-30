@@ -303,7 +303,9 @@ class AgentOrchestrator:
         self.total_usage = Usage()
         self.total_turns = 0
 
-    async def run(self, message: str) -> AsyncIterator[dict[str, Any]]:
+    async def run(
+        self, message: str, *, conversation_context: str = ""
+    ) -> AsyncIterator[dict[str, Any]]:
         snapshot = SnapshotService(self.cwd)
         with suppress(Exception):
             snapshot.create("pre-turn")
@@ -312,8 +314,15 @@ class AgentOrchestrator:
         self.total_turns = 0
         try:
             yield {"type": "text_delta", "text": "Phase 1: planner\n\n"}
+            reference = (
+                f"\n\nPrior conversation for reference (JSON):\n{conversation_context}"
+                if conversation_context
+                else ""
+            )
             plan_result = await self.planner.execute(
-                AgentMessage.task("orchestrator", f"Create an execution plan for:\n{message}")
+                AgentMessage.task(
+                    "orchestrator", f"Create an execution plan for:\n{message}{reference}"
+                )
             )
             self.total_usage = self.total_usage + plan_result.usage
             self.total_turns += plan_result.turns
@@ -326,7 +335,7 @@ class AgentOrchestrator:
             yield {"type": "text_delta", "text": self.summarize_steps(steps) + "\n"}
             yield {"type": "text_delta", "text": "Phase 2: workers and reviewer\n\n"}
             for event in await self._execute_steps(
-                steps, lambda text: {"type": "text_delta", "text": text}
+                steps, lambda text: {"type": "text_delta", "text": text}, reference
             ):
                 yield event
             final_text = self.build_final_result(steps)
@@ -357,6 +366,7 @@ class AgentOrchestrator:
         self,
         steps: list[ExecutionStep],
         event_factory,
+        reference: str = "",
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         retry_count: dict[str, int] = {}
@@ -381,6 +391,7 @@ class AgentOrchestrator:
                         steps,
                         retry_count,
                         worker_queue,
+                        reference,
                     )
                     for step in executable
                 )
@@ -393,11 +404,12 @@ class AgentOrchestrator:
         steps: list[ExecutionStep],
         retry_count: dict[str, int],
         worker_queue: asyncio.Queue[SubAgent],
+        reference: str,
     ) -> None:
         worker = await worker_queue.get()
         try:
             reviewer = self._subagent(f"reviewer-{step.id}", AgentRole.REVIEWER)
-            await self._run_step(step, steps, retry_count, worker, reviewer)
+            await self._run_step(step, steps, retry_count, worker, reviewer, reference)
         finally:
             worker.clear_history()
             worker_queue.put_nowait(worker)
@@ -409,9 +421,10 @@ class AgentOrchestrator:
         retry_count: dict[str, int],
         worker: SubAgent,
         reviewer: SubAgent,
+        reference: str = "",
     ) -> None:
         self._update_step(steps, step.id, step.started())
-        context = self.build_step_context(steps, step)
+        context = self.build_step_context(steps, step) + reference
         task_msg = AgentMessage.task("orchestrator", step.description)
         result = await worker.execute(task_msg, context, mode=step.mode)
         self.total_usage = self.total_usage + result.usage

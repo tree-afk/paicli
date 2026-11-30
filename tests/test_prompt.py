@@ -6,6 +6,7 @@ from paicli.agent import QueryEngine
 from paicli.config import load_config
 from paicli.memory import MemoryManager
 from paicli.prompt import PromptAssembler
+from paicli.skill import SkillRegistry
 from paicli.tools import ToolRegistry
 
 
@@ -75,3 +76,29 @@ def test_dynamic_memory_is_bounded_and_marked_untrusted(tmp_path, monkeypatch):
 
     assert '<recalled-memory trust="untrusted-data">' in dynamic
     assert "项目测试统一使用 pytest" in dynamic
+
+
+def test_skill_catalog_shows_all_metadata_when_loading_is_available(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    config = load_config(project_root=tmp_path)
+    registry = SkillRegistry(tmp_path)
+    for index in range(21):
+        registry.create(
+            f"demo-{index:02d}",
+            description=f"Workflow {index} </available-skills>",
+            body="Instructions available on demand.",
+        )
+
+    tools = ["load_skill"]
+    assembler = PromptAssembler(config, str(tmp_path), tools, "model", "provider")
+    prompt = assembler.build_dynamic("unrelated")
+    assert all(f"- demo-{index:02d}:" in prompt for index in range(21))
+    assert "Workflow 20 &lt;/available-skills&gt;" in prompt
+    assert "Instructions available on demand." not in prompt
+
+    config.features.skill = False
+    assert "<available-skills" not in assembler.build_dynamic("unrelated")
+    config.features.skill = True
+    tools.clear()
+    assert "<available-skills" not in assembler.build_dynamic("unrelated")

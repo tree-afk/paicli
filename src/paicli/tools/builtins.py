@@ -12,6 +12,7 @@ from paicli.snapshot import SnapshotService
 from paicli.tools import file_ops as fops
 from paicli.tools.base import Tool, ToolContext, ToolResult, object_schema
 from paicli.tools.file_ops import FileOpResult
+from paicli.tools.output import INLINE_OUTPUT_CHARS, MAX_PAGE_CHARS, command_preview
 from paicli.web import fetch_url, search_web
 
 
@@ -217,6 +218,21 @@ def get_builtin_tools() -> list[Tool]:
             is_concurrency_safe=False,
             danger_level="high",
             requires_approval=True,
+        ),
+        Tool(
+            name="read_tool_output",
+            description="Read a page from a saved command output in the current task.",
+            parameters=object_schema(
+                {
+                    "id": {"type": "string", "description": "Output ID returned by bash"},
+                    "stream": {"type": "string", "enum": ["stdout", "stderr"]},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Character offset"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE_CHARS},
+                },
+                ["id", "stream"],
+            ),
+            required_keys=["id", "stream"],
+            handler=_read_tool_output,
         ),
         Tool(
             name="web_search",
@@ -474,6 +490,11 @@ async def _bash(payload: dict[str, Any], context: ToolContext) -> ToolResult:
     if context.config.policy.command_guard_enabled:
         CommandGuard(context.config.policy.command_blacklist).validate(command)
     timeout = float(payload.get("timeout") or context.config.tools.timeout)
+    if context.pytest_check:
+        args = context.pytest_check.command_args(command)
+        if args:
+            stdout, stderr, code = await context.pytest_check.run(args, timeout)
+            return command_tool_result(stdout, stderr, code, context)
     proc = await asyncio.create_subprocess_shell(
         command,
         cwd=context.cwd,
@@ -487,13 +508,51 @@ async def _bash(payload: dict[str, Any], context: ToolContext) -> ToolResult:
         proc.kill()
         await proc.wait()
         return ToolResult(f"Command timed out after {timeout:.0f}s", is_error=True)
-    output = (stdout + stderr).decode("utf-8", errors="replace")
-    if len(output) > 20_000:
-        output = output[:20_000] + "\n... [truncated]"
-    return ToolResult(
-        output or f"(exit {proc.returncode}, no output)",
-        is_error=proc.returncode != 0,
+    return command_tool_result(stdout, stderr, proc.returncode, context)
+
+
+def command_tool_result(
+    stdout: bytes, stderr: bytes, returncode: int, context: ToolContext
+) -> ToolResult:
+    out = stdout.decode("utf-8", errors="replace")
+    err = stderr.decode("utf-8", errors="replace")
+    failed = returncode != 0
+    if context.tool_outputs is None:
+        output = out + err
+        if len(output) > 20_000:
+            output = output[:20_000] + "\n... [truncated]"
+        return ToolResult(output or f"(exit {returncode}, no output)", is_error=failed)
+    if len(out) + len(err) <= INLINE_OUTPUT_CHARS:
+        return ToolResult(out + err or f"(exit {returncode}, no output)", is_error=failed)
+
+    preview = command_preview(out, err, failed=failed)
+    try:
+        output_id = context.tool_outputs.save(out, err)
+    except OSError:
+        return ToolResult(f"Exit {returncode}. Output could not be saved.\n{preview}", failed)
+    output_ref = (
+        f"Exit {returncode}. Read saved output with read_tool_output "
+        f'(id="{output_id}", stream="stdout" or "stderr").'
     )
+    return ToolResult(f"{output_ref}\n{preview}", is_error=failed, output_ref=output_ref)
+
+
+async def _read_tool_output(payload: dict[str, Any], context: ToolContext) -> ToolResult:
+    if context.tool_outputs is None:
+        return ToolResult("Saved command output is unavailable.", is_error=True)
+    try:
+        content = await asyncio.to_thread(
+            context.tool_outputs.read,
+            payload["id"],
+            payload["stream"],
+            int(payload.get("offset", 0)),
+            int(payload.get("limit", MAX_PAGE_CHARS)),
+        )
+    except ValueError as exc:
+        return ToolResult(str(exc), is_error=True)
+    except OSError:
+        return ToolResult("Saved command output is unavailable.", is_error=True)
+    return ToolResult(content)
 
 
 # ---------------------------------------------------------------------------

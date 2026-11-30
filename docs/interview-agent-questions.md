@@ -8,7 +8,7 @@
 
 1. 加载用户/项目/环境配置并装配内置工具与 MCP 工具。
 2. 构造静态 Prompt，再按本次输入构造动态 Prompt。
-3. 做相关 Skill Top-K 候选匹配和动态长期记忆召回。
+3. 提供已启用 Skill 的名称和描述，并召回与本次请求相关的长期记忆。
 4. 在 ReAct 循环中接收文本、thinking、tool call 和 usage。
 5. ToolExecutor 负责并发策略、HITL、路径/命令保护和审计。
 6. 工具结果回灌模型，直到模型结束或达到最大轮数。
@@ -56,8 +56,8 @@ REPL 可用 `/team --plan <task>`，一次性 CLI 可用 `--mode team --worker-m
 
 每个 Worker 拿到完整 ToolRegistry，因此可以调用 `load_skill(name)`。调用链是：
 
-1. 当前输入先得到 Skill 候选。
-2. 模型判断候选是否适用并调用 `load_skill`。
+1. Worker 的动态提示词包含当前工作区已启用 Skill 的名称和描述。
+2. 模型根据子任务判断是否调用 `load_skill`。
 3. Skill 正文写入该 Worker 独占的 `SkillContextBuffer`。
 4. 工具执行后立即 drain，并附到当前 query 的下一模型轮。
 
@@ -77,12 +77,7 @@ REPL 可用 `/team --plan <task>`，一次性 CLI 可用 `--mode team --worker-m
 
 ## 7. 用户输入如何匹配 Skill
 
-采用两阶段选择：
-
-1. Harness 用 name、description、tags 做中英文词法/字符 n-gram Top-K 召回，显式 Skill 名优先，并过滤禁用项。
-2. 模型看到少量候选后做最终判断，只有适用时才调用 `load_skill` 读取正文。
-
-这样不用把所有 Skill 正文塞进上下文，也不会只按名称排序截取前 20 个。
+PaiCLI 将所有已启用 Skill 的名称和描述放入动态提示词，由模型结合任务判断适用性。模型可以调用 `load_skill` 加载一个或多个 Skill 的正文，也可以直接处理任务。这样只有模型主动加载的正文才进入后续上下文。
 
 ## 8. 有 Skill 沉淀机制吗
 
@@ -150,7 +145,7 @@ context_window - max_output_tokens - reserve_tokens
 
 静态前缀包含身份、稳定规则、角色协议和项目指令，适合 provider 前缀缓存。
 
-动态后缀每个请求重建，包含当前时间、cwd、模型、工具和本问题相关的长期记忆。Skill 候选也按当前输入动态生成。记忆和工具结果都标记为低信任数据，不能冒充系统规则。
+动态后缀每个请求重建，包含当前时间、cwd、模型、工具、已启用 Skill 的元数据和本问题相关的长期记忆。Skill 元数据和召回记忆均标记为不可信数据。
 
 实现：`src/paicli/prompt/assembler.py`。
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from paicli.types import Message
 
@@ -42,10 +42,9 @@ class CompressionResult:
 class ContextWindowManager:
     """Keep a conversation inside the model budget without breaking recent tool turns.
 
-    The compressor is deliberately deterministic. It creates an extractive rolling summary of
-    older turns, keeps recent turns verbatim, and only truncates oversized tool payloads as a
-    final safety valve. The summary remains short-term session state and is never written to
-    long-term memory automatically.
+    Older saved tool results can be replaced by references before summarizing the history.
+    The summary remains short-term session state and is never written to long-term memory
+    automatically.
     """
 
     def __init__(
@@ -70,10 +69,16 @@ class ContextWindowManager:
         system_prompt: str = "",
         tool_definitions: list[dict] | None = None,
     ) -> CompressionResult:
-        before = self._estimate_request(messages, system_prompt, tool_definitions or [])
+        tools = tool_definitions or []
+        before = self._estimate_request(messages, system_prompt, tools)
         over_message_limit = len(messages) > self.max_history_messages
         if before <= self.budget.compression_limit and not over_message_limit:
             return CompressionResult(list(messages), before, before, False)
+
+        messages = self._clear_saved_tool_payloads(messages)
+        after = self._estimate_request(messages, system_prompt, tools)
+        if after < before and after <= self.budget.compression_limit and not over_message_limit:
+            return CompressionResult(messages, before, after, True)
 
         split_at = self._recent_boundary(messages)
         if over_message_limit:
@@ -89,16 +94,26 @@ class ContextWindowManager:
 
         compacted: list[Message] = []
         if older:
+            references = "\n".join(
+                dict.fromkeys(
+                    ref for message in older for ref in (message.output_ref or "").splitlines()
+                )
+            )
+            summary = self._summarize(older, self.summary_max_chars)
             compacted.append(
-                Message(role="assistant", content=self._summarize(older, self.summary_max_chars))
+                Message(
+                    role="assistant",
+                    content=f"{summary}\n{references}" if references else summary,
+                    output_ref=references or None,
+                )
             )
         compacted.extend(recent)
         compacted = self._truncate_tool_payloads(compacted)
 
-        after = self._estimate_request(compacted, system_prompt, tool_definitions or [])
+        after = self._estimate_request(compacted, system_prompt, tools)
         if after > self.budget.compression_target_tokens and compacted:
-            compacted = self._shrink_summary(compacted, system_prompt, tool_definitions or [])
-            after = self._estimate_request(compacted, system_prompt, tool_definitions or [])
+            compacted = self._shrink_summary(compacted, system_prompt, tools)
+            after = self._estimate_request(compacted, system_prompt, tools)
 
         return CompressionResult(
             compacted,
@@ -113,6 +128,17 @@ class ContextWindowManager:
             return 0
         candidate = len(messages) - self.min_recent_messages
         return self._align_boundary(messages, candidate)
+
+    def _clear_saved_tool_payloads(self, messages: list[Message]) -> list[Message]:
+        boundary = max(0, len(messages) - self.min_recent_messages)
+        while boundary and messages[boundary].role == "tool":
+            boundary -= 1
+        return [
+            replace(message, content=message.output_ref)
+            if index < boundary and message.role == "tool" and message.output_ref
+            else message
+            for index, message in enumerate(messages)
+        ]
 
     @staticmethod
     def _align_boundary(messages: list[Message], candidate: int) -> int:
@@ -136,6 +162,10 @@ class ContextWindowManager:
         per_message = max(80, min(500, max_chars // max(1, len(messages))))
         for message in messages:
             text = _message_text(message)
+            if message.output_ref:
+                if message.role == "tool":
+                    continue
+                text = text.removesuffix(f"\n{message.output_ref}")
             text = re.sub(r"\s+", " ", text).strip()
             if not text and message.tool_calls:
                 text = json.dumps(message.tool_calls, ensure_ascii=False)
@@ -153,6 +183,7 @@ class ContextWindowManager:
             clone = _copy_message(message)
             if (
                 clone.role == "tool"
+                and not clone.output_ref
                 and isinstance(clone.content, str)
                 and len(clone.content) > self.tool_result_max_chars
             ):
@@ -173,10 +204,13 @@ class ContextWindowManager:
         result = [_copy_message(message) for message in messages]
         if result and "conversation-summary" in _message_text(result[0]):
             fixed_tokens = self._estimate_request(result[1:], system_prompt, tool_definitions)
+            references = f"\n{result[0].output_ref}" if result[0].output_ref else ""
+            fixed_tokens += estimate_text_tokens(references)
+            summary = _message_text(result[0]).removesuffix(references)
             remaining = max(128, self.budget.compression_target_tokens - fixed_tokens)
-            max_chars = max(256, min(len(result[0].content), remaining * 3))
-            if len(result[0].content) > max_chars:
-                result[0].content = result[0].content[: max_chars - 3] + "..."
+            max_chars = max(256, min(len(summary), remaining * 3))
+            if len(summary) > max_chars:
+                result[0].content = summary[: max_chars - 3] + "..." + references
         return result
 
     @staticmethod
@@ -230,4 +264,5 @@ def _copy_message(message: Message) -> Message:
         name=message.name,
         tool_call_id=message.tool_call_id,
         tool_calls=[dict(call) for call in message.tool_calls],
+        output_ref=message.output_ref,
     )

@@ -14,28 +14,26 @@ progress incrementally.
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
-from typing import Any, Callable, Literal
+from typing import Any
 
 from paicli.agent.orchestrator import AgentOrchestrator
 from paicli.agent.plan_execute import PlanExecuteAgent
-from paicli.agent.query import query as _query
+from paicli.agent.routing import AgentMode, recent_conversation, select_mode
 from paicli.config import PaiCliConfig
 from paicli.context import ContextBudget, ContextWindowManager
 from paicli.image import parse_image_references
 from paicli.llm.base import LlmClient
-from paicli.llm.pricing import CostBreakdown, ModelPriceProfile
 from paicli.prompt import PromptAssembler
-from paicli.skill import SkillContextBuffer, SkillRegistry
+from paicli.skill import SkillContextBuffer
 from paicli.snapshot import SnapshotService
 from paicli.tools.base import ToolContext
 from paicli.tools.executor import ToolExecutor
+from paicli.tools.output import ToolOutputStore
+from paicli.tools.pytest_check import PytestCheck
 from paicli.tools.registry import ToolRegistry
 from paicli.types import Message, QueryResult, Usage
-
-AgentMode = Literal["react", "plan", "team"]
 
 
 class Agent:
@@ -71,6 +69,7 @@ class Agent:
         system_prompt: str | None = None,
         max_turns: int = 20,
         max_plan_depth: int = 1,
+        worker_mode: str = "react",
     ) -> None:
         self.llm_client = llm_client
         self.tool_registry = tool_registry
@@ -80,15 +79,19 @@ class Agent:
         self.mode = mode
         self.max_turns = max_turns
         self.max_plan_depth = max_plan_depth
+        self.worker_mode = worker_mode
 
         # Build the base system prompt from personality profile and config.
-        self.system_prompt = system_prompt or PromptAssembler(
-            config=config,
-            cwd=cwd,
-            tool_names=tool_registry.list_names(),
-            model=llm_client.model_name,
-            provider=llm_client.provider_name,
-        ).build_static()
+        self.system_prompt = (
+            system_prompt
+            or PromptAssembler(
+                config=config,
+                cwd=cwd,
+                tool_names=tool_registry.list_names(),
+                model=llm_client.model_name,
+                provider=llm_client.provider_name,
+            ).build_static()
+        )
 
         # Conversation state.
         self.history: list[Message] = []
@@ -136,15 +139,16 @@ class Agent:
             snapshot.create("pre-turn")
 
         try:
-            if self.mode == "plan":
-                async for event in self._run_plan(message):
-                    yield event
+            if self.mode == "auto":
+                events = self._run_auto(message)
+            elif self.mode == "plan":
+                events = self._run_plan(message)
             elif self.mode == "team":
-                async for event in self._run_team(message):
-                    yield event
+                events = self._run_team(message)
             else:
-                async for event in self._run_react(message):
-                    yield event
+                events = self._run_react(message)
+            async for event in events:
+                yield event
         finally:
             with suppress(Exception):
                 snapshot.create("post-turn")
@@ -156,18 +160,75 @@ class Agent:
         turns = 0
         usage = Usage()
         cost: dict[str, Any] = {}
+        mode = None
+        routing: dict[str, Any] = {}
         async for event in self.run(message):
             event_type = event.get("type")
             if event_type == "text_delta":
                 text += str(event.get("text") or "")
             elif event_type == "error":
                 raise event["error"]  # type: ignore[arg-type]
+            elif event_type == "mode_selected":
+                routing = {key: value for key, value in event.items() if key != "type"}
             elif event_type == "done":
                 tokens = int(event.get("total_tokens") or 0)
                 turns = int(event.get("total_turns") or 0)
                 usage = Usage.from_mapping(event.get("usage") or {})
+                mode = event.get("mode")
                 cost = dict(event.get("cost") or {})
-        return QueryResult(text=text, total_tokens=tokens, turns=turns, usage=usage, cost=cost)
+        return QueryResult(
+            text=text,
+            total_tokens=tokens,
+            turns=turns,
+            usage=usage,
+            cost=cost,
+            mode=mode,
+            routing=routing,
+        )
+
+    async def _run_auto(self, message: str) -> AsyncIterator[dict[str, Any]]:
+        history = list(self.history)
+        context = recent_conversation(history)
+        mode, reason, fallback, routing_usage = await select_mode(self.llm_client, message, context)
+        yield {
+            "type": "mode_selected",
+            "mode": mode,
+            "reason": reason,
+            "fallback": fallback,
+            "usage": routing_usage.to_dict(),
+        }
+
+        if mode == "plan":
+            task = (
+                f"{message}\n\nPrior conversation for reference (JSON):\n{context}"
+                if context
+                else message
+            )
+            events = self._run_plan(task)
+        elif mode == "team":
+            events = self._run_team(message, conversation_context=context)
+        else:
+            events = self._run_react(message)
+
+        async for event in events:
+            if event.get("type") == "done":
+                if mode != "react":
+                    self.history = [
+                        *history,
+                        Message(role="user", content=message),
+                        *self.history[1:],
+                    ]
+                self.last_usage = self.last_usage + routing_usage
+                self.last_cost = _calculate_costs(self.llm_client, self.last_usage)
+                event = {
+                    **event,
+                    "mode": mode,
+                    "messages": self.history,
+                    "total_tokens": self.last_usage.total_tokens,
+                    "usage": self.last_usage.to_dict(),
+                    "cost": self.last_cost,
+                }
+            yield event
 
     # ------------------------------------------------------------------
     # History management
@@ -186,9 +247,7 @@ class Agent:
 
     async def _run_react(self, message: str) -> AsyncIterator[dict[str, Any]]:
         """Standard ReAct loop (the default and most common mode)."""
-        # Prepend skill candidates that match the user message.
         original = message
-        message = _prepend_skill_candidates(message, self.cwd, self.config)
         message = _prepend_skill_context(message, self.skill_context_buffer)
 
         messages = [
@@ -198,11 +257,16 @@ class Agent:
 
         tool_defs = self.tool_registry.definitions()
         executor = ToolExecutor(self.tool_registry)
+        check = PytestCheck.from_request(original, self.cwd)
         context = ToolContext(
             cwd=self.cwd,
             config=self.config,
             approval_callback=self.approval_callback,
             skill_context_buffer=self.skill_context_buffer,
+            pytest_check=check,
+            tool_outputs=(
+                ToolOutputStore() if self.tool_registry.get("read_tool_output") else None
+            ),
         )
 
         # Build the dynamic part of the system prompt (tool list, cwd, etc.).
@@ -215,6 +279,12 @@ class Agent:
         ).build_dynamic(original)
 
         effective_system = f"{self.system_prompt}\n\n{dynamic_prompt}".strip()
+        if check:
+            effective_system += (
+                "\nThe user requested verification. After the final edit, run the local bash "
+                f'tool with the direct command: python -m pytest -q "{check.target}". '
+                "Report only the scope actually tested."
+            )
 
         # Context-window manager for history compression.
         context_manager = ContextWindowManager(
@@ -232,6 +302,8 @@ class Agent:
 
         total_usage = Usage()
         turn = 0
+        reminded = False
+        verdict = None
 
         while turn < self.max_turns:
             turn += 1
@@ -267,7 +339,8 @@ class Agent:
                 if event_type == "text_delta":
                     delta = str(event.get("text") or "")
                     text += delta
-                    yield {"type": "text_delta", "text": delta}
+                    if not check:
+                        yield {"type": "text_delta", "text": delta}
                 elif event_type == "thinking_delta":
                     delta = str(event.get("thinking") or "")
                     thinking += delta
@@ -298,6 +371,29 @@ class Agent:
 
             # If the model didn't request any tools, we're done.
             if stop_reason != "tool_use" and not tool_calls:
+                if check:
+                    verdict = await check.verdict()
+                    messages.pop()  # Only publish the draft after checking the evidence.
+                    if (
+                        verdict["status"] in ("unverified", "stale")
+                        and not reminded
+                        and turn < self.max_turns
+                    ):
+                        reminded = True
+                        messages.append(
+                            Message(
+                                role="user",
+                                content=(
+                                    f'PaiCLI 验证检查：{verdict["detail"]} 请在当前版本执行 '
+                                    f'python -m pytest -q "{check.target}" 后再结束。'
+                                ),
+                            )
+                        )
+                        verdict = None
+                        continue
+                    if verdict["status"] == "passed" and text:
+                        messages.append(assistant_msg)
+                        yield {"type": "text_delta", "text": text}
                 break
 
             # Run tools.
@@ -331,6 +427,7 @@ class Agent:
                         role="tool",
                         content=model_content,
                         tool_call_id=result.tool_use_id,
+                        output_ref=result.output_ref,
                     )
                 )
 
@@ -345,6 +442,17 @@ class Agent:
                     )
                 )
 
+        if check:
+            verdict = verdict or await check.verdict()
+            label = {"passed": "通过", "failed": "失败"}.get(verdict["status"], "未验证")
+            summary = f'pytest 验证（{check.target}）：{label}。{verdict["detail"]}'
+            if messages and messages[-1].role == "assistant" and not messages[-1].tool_calls:
+                summary = "\n\n" + summary
+                messages[-1].content = str(messages[-1].content) + summary
+            else:
+                messages.append(Message(role="assistant", content=summary))
+            yield {"type": "text_delta", "text": summary}
+
         # Persist history for next user message and report final usage.
         self.history = list(messages)
         self.last_usage = total_usage
@@ -356,6 +464,8 @@ class Agent:
             "usage": total_usage.to_dict(),
             "messages": self.history,
         }
+        if verdict:
+            done_event["verification"] = verdict
         costs = _calculate_costs(self.llm_client, total_usage)
         if costs:
             done_event["cost"] = costs
@@ -381,7 +491,9 @@ class Agent:
                 self.last_cost = dict(event.get("cost") or {})
             yield event
 
-    async def _run_team(self, message: str) -> AsyncIterator[dict[str, Any]]:
+    async def _run_team(
+        self, message: str, *, conversation_context: str = ""
+    ) -> AsyncIterator[dict[str, Any]]:
         """Multi-agent team mode: planner → parallel workers → reviewer."""
         orchestrator = AgentOrchestrator(
             llm_client=self.llm_client,
@@ -389,9 +501,9 @@ class Agent:
             config=self.config,
             cwd=self.cwd,
             approval_callback=self.approval_callback,
-            default_worker_mode="react",
+            default_worker_mode=self.worker_mode,
         )
-        async for event in orchestrator.run(message):
+        async for event in orchestrator.run(message, conversation_context=conversation_context):
             if event.get("type") == "done":
                 self.history = list(event.get("messages") or [])
                 self.last_usage = Usage.from_mapping(event.get("usage") or {})
@@ -467,26 +579,6 @@ def _tool_name_by_id(calls: list[dict[str, Any]], tool_call_id: str) -> str:
         if call.get("id") == tool_call_id:
             return str(call.get("function", {}).get("name") or "unknown")
     return "unknown"
-
-
-def _prepend_skill_candidates(user_message: str, cwd: str, config: PaiCliConfig) -> str:
-    if not config.features.skill:
-        return user_message
-    candidates = SkillRegistry(cwd).match(user_message, top_k=5)
-    if not candidates:
-        return user_message
-    lines = [
-        "Relevant skill candidates for this request:",
-        "Call load_skill(name) before proceeding when a candidate applies.",
-    ]
-    for skill in candidates:
-        description = " ".join(skill.description.split())
-        if len(description) > 300:
-            description = description[:297] + "..."
-        tags = f" [tags: {', '.join(skill.tags)}]" if skill.tags else ""
-        lines.append(f"- {skill.name}: {description}{tags}")
-    candidate_text = "\n".join(lines)
-    return f"{candidate_text}\n\n---\nUser request:\n{user_message}"
 
 
 def _prepend_skill_context(user_message: str, skill_context_buffer: SkillContextBuffer) -> str:

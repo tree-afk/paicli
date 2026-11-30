@@ -9,9 +9,9 @@ from paicli.context import ContextBudget, ContextWindowManager
 from paicli.image import parse_image_references
 from paicli.llm.base import LlmClient
 from paicli.prompt import PromptAssembler
-from paicli.skill import SkillRegistry
 from paicli.tools.base import ToolContext
 from paicli.tools.executor import ToolExecutor
+from paicli.tools.output import ToolOutputStore
 from paicli.tools.registry import ToolRegistry
 from paicli.types import Message, Usage
 
@@ -30,7 +30,6 @@ async def query(
     max_turns: int = 20,
 ) -> AsyncIterator[dict[str, Any]]:
     original_user_message = user_message
-    user_message = _prepend_skill_candidates(user_message, cwd, config)
     user_message = _prepend_skill_context(user_message, skill_context_buffer)
     messages = [
         *(history or []),
@@ -43,6 +42,7 @@ async def query(
         config=config,
         approval_callback=approval_callback,
         skill_context_buffer=skill_context_buffer,
+        tool_outputs=ToolOutputStore() if tool_registry.get("read_tool_output") else None,
     )
     dynamic_prompt = PromptAssembler(
         config=config,
@@ -159,6 +159,7 @@ async def query(
                     role="tool",
                     content=model_content,
                     tool_call_id=result.tool_use_id,
+                    output_ref=result.output_ref,
                 )
             )
         if loaded_skill_context and not injected:
@@ -242,26 +243,6 @@ def _drain_skill_context(skill_context_buffer) -> str:
     if not skill_context_buffer or skill_context_buffer.is_empty():
         return ""
     return skill_context_buffer.drain()
-
-
-def _prepend_skill_candidates(user_message: str, cwd: str, config: PaiCliConfig) -> str:
-    if not config.features.skill:
-        return user_message
-    candidates = SkillRegistry(cwd).match(user_message, top_k=5)
-    if not candidates:
-        return user_message
-    lines = [
-        "Relevant skill candidates for this request:",
-        "Call load_skill(name) before proceeding when a candidate applies.",
-    ]
-    for skill in candidates:
-        description = " ".join(skill.description.split())
-        if len(description) > 300:
-            description = description[:297] + "..."
-        tags = f" [tags: {', '.join(skill.tags)}]" if skill.tags else ""
-        lines.append(f"- {skill.name}: {description}{tags}")
-    candidate_text = "\n".join(lines)
-    return f"{candidate_text}\n\n---\nUser request:\n{user_message}"
 
 
 def _calculate_costs(llm_client: LlmClient, usage: Usage) -> dict[str, Any]:
